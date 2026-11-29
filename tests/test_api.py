@@ -7,7 +7,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.engine import LoadRun, RunConfig, RunManager
+from app.engine import LoadRun, Outcome, RunConfig, _Request
 from app.main import create_app
 
 
@@ -272,6 +272,193 @@ def test_value_error_for_timeout_above_safety_cap() -> None:
             "http://target.test",
             max_call_ms=1000,
         )
+
+
+class BlockingTransport(httpx.AsyncBaseTransport):
+    """Synchronously blocks the event loop inside the given seqs' calls.
+
+    Simulates a busy load box: the loop cannot run timeout callbacks until
+    the blocking call returns, so any timing decision based on "when the
+    runner coroutine resumes" instead of the real completion instant is
+    wrong.
+    """
+
+    def __init__(self, block_s: float, block_seqs: tuple[int, ...] = (0,)) -> None:
+        self.block_s = block_s
+        self.block_seqs = block_seqs
+        self.seen: list[int] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        seq = int(request.headers["X-Load-Seq"])
+        self.seen.append(seq)
+        if seq in self.block_seqs:
+            time.sleep(self.block_s)
+        return httpx.Response(200, json={"seq": seq})
+
+
+def test_late_response_under_starved_loop_is_response_timeout() -> None:
+    """A response finishing after the deadline is never counted on_time.
+
+    With the event loop blocked inside the HTTP call, the timeout wait cannot
+    fire before the call completes.  Timeliness must therefore be judged from
+    the call's real completion instant, not from callback ordering.
+    """
+
+    async def scenario() -> None:
+        transport = BlockingTransport(block_s=0.15)
+        run = LoadRun(
+            RunConfig(rps=1000, total=1, max_in_flight=1, timeout_ms=100),
+            "http://target.test",
+            transport=transport,
+        )
+        run.start()
+        for _ in range(500):
+            if run.done:
+                break
+            await asyncio.sleep(0.01)
+        snap = run.snapshot()
+        assert snap["state"] == "completed"
+        assert snap["on_time"] == 0, snap
+        assert snap["response_timeout"] == 1, snap
+        assert snap["accounted"] == 1
+        assert transport.seen == [0]
+        await run.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_call_starting_after_deadline_is_skipped_as_queue_timeout() -> None:
+    """If the HTTP call has not started by the deadline, skip it entirely.
+
+    The request must not be sent, must not count toward ``sent``/in-flight,
+    and its reserved slot must be returned so the cap keeps working.
+    """
+
+    async def scenario() -> None:
+        class GateTransport(httpx.AsyncBaseTransport):
+            def __init__(self) -> None:
+                self.seen: list[int] = []
+
+            async def handle_async_request(self, request):
+                seq = int(request.headers["X-Load-Seq"])
+                self.seen.append(seq)
+                return httpx.Response(200, json={"seq": seq})
+
+        transport = GateTransport()
+        run = LoadRun(
+            RunConfig(rps=10, total=2, max_in_flight=2, timeout_ms=50),
+            "http://target.test",
+            transport=transport,
+        )
+        run.start()
+        # Reproduce dispatcher reservations made before the loop starved:
+        # two slots reserved, both deadlines already in the past when the
+        # call coroutines finally get their first turn.
+        r0 = _Request(seq=0, scheduled_at=1000.0, deadline=1000.05)
+        r1 = _Request(seq=1, scheduled_at=1000.1, deadline=1000.15)
+        run._slots = 2
+        await asyncio.gather(run._call(r0), run._call(r1))
+        snap = run.snapshot()
+        assert r0.outcome is Outcome.QUEUE_TIMEOUT
+        assert r1.outcome is Outcome.QUEUE_TIMEOUT
+        assert snap["queue_timeout"] == 2
+        assert snap["response_timeout"] == 0
+        assert snap["sent"] == 0
+        assert snap["in_flight"] == 0
+        assert run._slots == 0, "slot must be returned for skipped requests"
+        assert transport.seen == [], "no HTTP call may start for an expired request"
+        await run.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_response_finished_in_time_stays_on_time_when_accounting_is_late() -> None:
+    """A call that finished before the deadline is on_time even if the runner
+    only gets around to counting it later.
+
+    The HTTP exchange finishes at ~20 ms (deadline 200 ms).  The call
+    coroutine's deadline wait is then made to return late, so when it wakes
+    both "timed out" and "call done" are observable at once -- the exact
+    scheduling hazard a busy load box produces.  Timeliness must still be
+    decided from the call's real completion instant, not from which callback
+    the loop happened to run first.
+    """
+
+    class FastTransport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.seen: list[int] = []
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            seq = int(request.headers["X-Load-Seq"])
+            self.seen.append(seq)
+            if seq == 0:
+                await asyncio.sleep(0.02)
+            return httpx.Response(200, json={"seq": seq})
+
+    async def scenario() -> None:
+        import app.engine as engine
+
+        transport = FastTransport()
+        run = LoadRun(
+            RunConfig(rps=1000, total=1, max_in_flight=1, timeout_ms=200),
+            "http://target.test",
+            transport=transport,
+        )
+        real_wait = asyncio.wait
+
+        async def lagging_wait(fs, *, timeout=None, **kwargs):
+            # The runner's 200 ms deadline wait is descheduled past 250 ms;
+            # by then the 20 ms call is long done.
+            if timeout == 0.2:
+                await asyncio.sleep(0.25)
+                return real_wait(fs, timeout=0, **kwargs)
+            return await real_wait(fs, timeout=timeout, **kwargs)
+
+        engine.asyncio.wait = lagging_wait  # type: ignore[assignment]
+        try:
+            run.start()
+            for _ in range(500):
+                if run.done:
+                    break
+                await asyncio.sleep(0.01)
+            snap = run.snapshot()
+        finally:
+            engine.asyncio.wait = real_wait  # type: ignore[assignment]
+        assert snap["state"] == "completed", snap
+        assert snap["on_time"] == 1, snap
+        assert snap["response_timeout"] == 0
+        assert snap["accounted"] == 1
+        await run.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_in_flight_cap_only_counts_calls_actually_started() -> None:
+    """Skipped (never-started) requests free slots; later requests can use them."""
+
+    transport = ScriptedTransport()
+    transport.delays = {0: 0.05}
+    app = create_app("http://target.test", transport=transport)
+    with TestClient(app) as client:
+        run_id = client.post(
+            "/runs",
+            # arrivals every 100 ms, 150 ms deadline, cap 1:
+            # seq 0 holds the only slot briefly; everything queued behind it
+            # either gets sent with its original deadline or is skipped, and
+            # the run must still finish with every request accounted once.
+            json={"rps": 10, "total": 6, "max_in_flight": 1, "timeout_ms": 150},
+        ).json()["run_id"]
+        snap = wait_done(client, run_id)
+    assert snap["accounted"] == 6
+    assert snap["in_flight"] == 0
+    assert snap["sent"] == len(transport.seen)
+    assert (
+        snap["on_time"]
+        + snap["queue_timeout"]
+        + snap["response_timeout"]
+        + snap["failed"]
+        == 6
+    )
 
 
 if __name__ == "__main__":

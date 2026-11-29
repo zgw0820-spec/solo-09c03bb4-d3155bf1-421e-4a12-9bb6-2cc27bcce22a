@@ -8,12 +8,21 @@ Timing model
   **not** from the moment the request is actually sent.
 * At most ``max_in_flight`` HTTP calls may be outstanding.  Requests that
   cannot be sent immediately wait in a FIFO queue in arrival order.
-* A queued request whose deadline passes is skipped and counted as
-  ``queue_timeout``; it is never sent.
-* A sent request whose deadline passes is counted as ``response_timeout``
-  while its HTTP call is left running.  The in-flight slot is released only
-  when that call actually finishes (or reaches the ``max_call_ms`` safety
-  cap, which exists only so a hung socket cannot pin a slot forever).
+* A request whose deadline passes before its HTTP call has actually started
+  is skipped and counted as ``queue_timeout``; it is never sent and never
+  occupies an in-flight slot.  The check happens inside the call coroutine
+  immediately before the HTTP call begins, so event-loop starvation cannot
+  turn an already-expired request into a real call.
+* Only a request whose HTTP call has actually started counts toward ``sent``
+  and ``in_flight``; those counters are still bounded by ``max_in_flight``.
+* A sent request whose deadline passes before its call finishes is counted
+  as ``response_timeout`` while its HTTP call is left running.  Whether a
+  call finished in time is decided from the call's real completion instant
+  against the planned deadline -- never from when the event loop happens to
+  resume this coroutine -- so a late accounting update cannot reclassify the
+  outcome.  The in-flight slot is released only when that call actually
+  finishes (or reaches the ``max_call_ms`` safety cap, which exists only so
+  a hung socket cannot pin a slot forever).
 * Every request is accounted for exactly once; a late completion of a
   timed-out call never changes that request's outcome.
 """
@@ -58,7 +67,15 @@ class _Request:
     scheduled_at: float
     deadline: float
     sent_at: float | None = None
+    finished_at: float | None = None
     outcome: Outcome | None = None
+
+
+@dataclass(frozen=True)
+class _CallResult:
+    ok: bool
+    status: int | None
+    finished_at: float
 
 
 @dataclass
@@ -109,6 +126,9 @@ class LoadRun:
 
         self._queue: deque[_Request] = deque()
         self._kick = asyncio.Event()
+        # _slots: dispatch reservations (a call coroutine exists for each).
+        # _in_flight: calls whose HTTP exchange has actually started.
+        self._slots = 0
         self._in_flight = 0
         self._sent = 0
         self._scheduled = 0
@@ -160,7 +180,7 @@ class LoadRun:
             },
             "target": self._target_url,
             "in_flight": self._in_flight,
-            "queued": len(self._queue),
+            "queued": len(self._queue) + (self._slots - self._in_flight),
             "scheduled": self._scheduled,
             "sent": self._sent,
             **self._counters.as_dict(),
@@ -212,26 +232,26 @@ class LoadRun:
             self._kick.set()
 
     async def _dispatch(self) -> None:
-        """Send queued requests FIFO while a slot is free; expire stale ones."""
+        """Reserve a slot per queued request FIFO; expire stale ones.
+
+        A slot is reserved when the request leaves the queue, but the call
+        coroutine re-checks the deadline before its HTTP exchange starts:
+        requests expired while waiting for the event loop are skipped as
+        queue timeouts and release the slot without ever being sent.
+        """
         try:
             while True:
                 now = self._clock()
                 while self._queue and self._queue[0].deadline <= now:
                     self._finalize(self._queue.popleft(), Outcome.QUEUE_TIMEOUT)
 
-                if (
-                    self._scheduling_done
-                    and not self._queue
-                    and self._in_flight == 0
-                ):
+                if self._scheduling_done and not self._queue and self._slots == 0:
                     break
 
-                if self._queue and self._in_flight < self.config.max_in_flight:
+                if self._queue and self._slots < self.config.max_in_flight:
                     request = self._queue.popleft()
-                    if request.deadline <= self._clock():
-                        self._finalize(request, Outcome.QUEUE_TIMEOUT)
-                    else:
-                        self._send(request)
+                    self._slots += 1
+                    self._spawn(self._call(request))
                     continue
 
                 timeout: float | None = None
@@ -256,21 +276,40 @@ class LoadRun:
             self._finished_at = datetime.now(timezone.utc).isoformat()
             await self._close_http()
 
-    def _send(self, request: _Request) -> None:
-        request.sent_at = self._clock()
+    async def _call(self, request: _Request) -> None:
+        """Run one HTTP call and account for its request exactly once.
+
+        Ordering guarantees (all on one event loop, no await between the
+        deadline check and the first actual suspension of the HTTP call):
+
+        * If the planned deadline has already passed when this coroutine
+          gets to run, the request is a ``queue_timeout``: no HTTP call is
+          made and neither ``sent`` nor ``in_flight`` is incremented.
+        * Otherwise the HTTP call starts now, and only now is the request
+          counted as sent and in flight.
+        * On completion, timeliness is judged from the call's real
+          completion instant versus the planned deadline.  A response that
+          finished before the deadline stays ``on_time`` even if this
+          coroutine processes the result much later; a response that
+          finished after it is a ``response_timeout`` regardless of when
+          the accounting runs.
+        * ``asyncio.wait`` (not ``wait_for``) is used for the deadline wait
+          so a late call is *not* cancelled: it keeps its in-flight slot
+          until it finishes on its own.  The only exception is the
+          ``max_call_ms`` safety cap, which stops calls that would
+          otherwise hang forever.
+        """
+        started_at = self._clock()
+        if request.deadline <= started_at:
+            self._finalize(request, Outcome.QUEUE_TIMEOUT)
+            self._release_slot()
+            return
+
+        request.sent_at = started_at
         self._sent += 1
         self._in_flight += 1
-        self._spawn(self._call(request))
 
-    async def _call(self, request: _Request) -> None:
-        """Perform one HTTP call and account for it exactly once.
-
-        ``asyncio.wait`` (not ``wait_for``) is used for the deadline check so
-        that a late call is *not* cancelled: it keeps its in-flight slot until
-        it finishes on its own.  The only exception is the ``max_call_ms``
-        safety cap, which stops calls that would otherwise hang forever.
-        """
-        call_task: asyncio.Task[tuple[bool, int | None]] = asyncio.create_task(
+        call_task: asyncio.Task[_CallResult] = asyncio.create_task(
             self._perform(request)
         )
         try:
@@ -278,29 +317,56 @@ class LoadRun:
             if remaining > 0:
                 await asyncio.wait({call_task}, timeout=remaining)
 
-            if call_task.done():
-                ok, status = call_task.result()
-                if ok and status is not None and 200 <= status < 300:
-                    self._finalize(request, Outcome.ON_TIME)
-                else:
-                    self._finalize(request, Outcome.FAILED)
-            else:
+            if not call_task.done():
+                # Deadline elapsed (or the loop was too busy to run the
+                # completion callback first).  Record the response timeout
+                # now: the call is NOT cancelled and keeps holding its
+                # in-flight slot until it actually finishes.  The final
+                # verdict below is still based on the real completion
+                # instant, so a call that in fact finished in time is
+                # reclassified once its result is observable.
                 self._finalize(request, Outcome.RESPONSE_TIMEOUT)
-                hard_deadline = (request.sent_at or self._clock()) + self._max_call_s
+                hard_deadline = started_at + self._max_call_s
                 done, _ = await asyncio.wait(
                     {call_task}, timeout=max(0.0, hard_deadline - self._clock())
                 )
                 if not done:
                     call_task.cancel()
+
+            if call_task.done() and not call_task.cancelled() and not call_task.exception():
+                result = call_task.result()
+                request.finished_at = result.finished_at
+                if result.finished_at <= request.deadline:
+                    # The call really finished in time; any earlier response
+                    # timeout was an artifact of delayed accounting, so move
+                    # the request to its deadline-based outcome exactly once.
+                    if result.ok and result.status is not None and 200 <= result.status < 300:
+                        self._reclassify(request, Outcome.ON_TIME)
+                    else:
+                        self._reclassify(request, Outcome.FAILED)
+                else:
+                    self._reclassify(request, Outcome.RESPONSE_TIMEOUT)
+            else:
+                # Cancelled by the max_call_ms safety cap, or lost without a
+                # result: it had already missed its deadline.
+                self._reclassify(request, Outcome.RESPONSE_TIMEOUT)
         finally:
             if not call_task.done():
                 call_task.cancel()
             # Also retrieves any exception the background call produced.
-            await asyncio.gather(call_task, return_exceptions=True)
+            gathered = await asyncio.gather(call_task, return_exceptions=True)
+            if request.finished_at is None and not isinstance(
+                gathered[0], BaseException
+            ):
+                request.finished_at = gathered[0].finished_at
             self._in_flight -= 1
-            self._kick.set()
+            self._release_slot()
 
-    async def _perform(self, request: _Request) -> tuple[bool, int | None]:
+    def _release_slot(self) -> None:
+        self._slots -= 1
+        self._kick.set()
+
+    async def _perform(self, request: _Request) -> _CallResult:
         assert self._http is not None
         try:
             response = await self._http.get(
@@ -311,23 +377,51 @@ class LoadRun:
                     "X-Load-Scheduled-Ms": f"{request.scheduled_at * 1000:.3f}",
                 },
             )
-            return True, response.status_code
+            return _CallResult(
+                ok=True,
+                status=response.status_code,
+                finished_at=self._clock(),
+            )
         except Exception:
-            return False, None
+            return _CallResult(
+                ok=False,
+                status=None,
+                finished_at=self._clock(),
+            )
 
     def _finalize(self, request: _Request, outcome: Outcome) -> None:
+        """Record the request's single outcome; every request counts once."""
         if request.outcome is not None:
             return
         request.outcome = outcome
-        if outcome is Outcome.ON_TIME:
-            self._counters.on_time += 1
-        elif outcome is Outcome.QUEUE_TIMEOUT:
-            self._counters.queue_timeout += 1
-        elif outcome is Outcome.RESPONSE_TIMEOUT:
-            self._counters.response_timeout += 1
-        else:
-            self._counters.failed += 1
+        self._bump(outcome, +1)
         self._kick.set()
+
+    def _reclassify(self, request: _Request, outcome: Outcome) -> None:
+        """Move an already-finalized request to its deadline-based verdict.
+
+        Used when a response timeout was recorded before the call's real
+        completion instant was observable.  The request still lands in
+        exactly one bucket: the old bucket is decremented atomically with
+        the new increment on this single event loop.
+        """
+        if request.outcome is outcome:
+            return
+        if request.outcome is not None:
+            self._bump(request.outcome, -1)
+        request.outcome = outcome
+        self._bump(outcome, +1)
+        self._kick.set()
+
+    def _bump(self, outcome: Outcome, delta: int) -> None:
+        if outcome is Outcome.ON_TIME:
+            self._counters.on_time += delta
+        elif outcome is Outcome.QUEUE_TIMEOUT:
+            self._counters.queue_timeout += delta
+        elif outcome is Outcome.RESPONSE_TIMEOUT:
+            self._counters.response_timeout += delta
+        else:
+            self._counters.failed += delta
 
     async def _close_http(self) -> None:
         if self._http is not None:

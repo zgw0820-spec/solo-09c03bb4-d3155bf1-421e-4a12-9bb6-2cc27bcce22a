@@ -1,0 +1,28 @@
+services:
+  target:
+    build: .
+    command: ["uvicorn", "mock_service:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8001/healthz')"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  loadgen:
+    build: .
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      LOADGEN_TARGET_URL: http://target:8001
+      LOADGEN_MAX_CALL_MS: "60000"
+    ports:
+      - "8000:8000"
+    depends_on:
+      target:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 2s
+      timeout: 2s
+      retries: 15

@@ -1,0 +1,23 @@
+### Health
+GET http://localhost:8000/healthz
+
+### Configure target: seq 3 slow (800ms), seq 10/11 fail with 503
+POST http://localhost:8001/admin/config
+Content-Type: application/json
+
+{"default_ms": 20, "seq_delays_ms": {"3": 800}, "fail_seqs": [10, 11], "fail_status": 503}
+
+### Start a run: 10 rps, 12 requests, 1 in flight, 300ms deadline
+POST http://localhost:8000/runs
+Content-Type: application/json
+
+{"rps": 10, "total": 12, "max_in_flight": 1, "timeout_ms": 300, "path": "/work"}
+
+### Poll a run (paste run_id from the response above)
+GET http://localhost:8000/runs/run_REPLACE_ME
+
+### List runs
+GET http://localhost:8000/runs
+
+### Cancel a run
+POST http://localhost:8000/runs/run_REPLACE_ME/cancel
